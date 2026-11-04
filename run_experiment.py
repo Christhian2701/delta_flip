@@ -234,8 +234,8 @@ def main(args):
     
     # Define algorithms to run
     # Comparison: FLIPS vs FedAvg vs FedBuff vs FedProx vs FedLama
-    #algorithms = ['flips', 'fedavg', 'fedbuff', 'fedprox', 'fedlama']
-    algorithms = ['fedavg']
+    algorithms = ['flips', 'fedavg', 'fedbuff', 'fedprox', 'fedlama']
+    #algorithms = ['fedavg']
     
     for algo in algorithms:
         print(f"\n" + "#" * 60)

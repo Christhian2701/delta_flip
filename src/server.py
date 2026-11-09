@@ -9,6 +9,10 @@ from aggregators.flips_aggregator import FLIPSAggregator
 from aggregators.fedprox import FedProxAggregator
 from aggregators.fedlama import FedLamaAggregator
 from aggregators.delta_decompress import delta_decompress
+from huffman import decode as huffman_decode
+from topk import measure as measure_topk, distortion, validate_fraction
+from pathlib import Path
+import uuid
 
 import gzip
 import pickle
@@ -39,6 +43,12 @@ class FLIPSServer:
         """
         self.global_model = model
         self.config = config
+        self.topk_fraction = validate_fraction(config.get('topk_retention_fraction', 0.1))
+        self.trace_dir = Path(config.get('run_output_dir', 'new_results')) / ('traces_' + uuid.uuid4().hex)
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
+        self.config = dict(config, trace_dir=str(self.trace_dir))
+        self.topk_model = keras.models.clone_model(model)
+        self.topk_model.compile(optimizer='sgd', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
         self.num_rounds = config['num_rounds']
         self.clients_per_round = config['clients_per_round']
         self.delta_model = keras.models.clone_model(model)
@@ -137,12 +147,15 @@ class FLIPSServer:
         # Client updates
         client_updates = {} # Changed to dictionary for easier access by client_id
         total_compressed_size = 0
+        pipeline_totals = dict(full_serialized=0, full_gzip=0, delta_gzip=0, huffman=0)
+        topk_updates, topk_records = {}, []
 
         current_lr = self.get_cosine_lr(round_num, self.num_rounds, lr_max=self.initial_lr)
 
         #self.config['learning_rate'] = current_lr
         
         for client in selected_clients:
+            client.config = dict(client.config, trace_dir=str(self.trace_dir))
             # Phase 2 & 3: Get contact time from client propery
             # In Phase 3 this comes from vehicle mobility and is set before calling run_round
 
@@ -174,6 +187,50 @@ class FLIPSServer:
                 'deltas_dictionary': deltas_dictionary
             }
             total_compressed_size += size
+            reconstructed, topk_record = measure_topk(local_weights, self.topk_fraction, client.topk_payload)
+            original_bytes = len(pickle.dumps(local_weights))
+            topk_record.update(original_payload_bytes=original_bytes,
+                compression_ratio=original_bytes / topk_record['payload_bytes'],
+                compression_percentage=100 * (1 - topk_record['payload_bytes'] / original_bytes),
+                algorithm=self.config.get('algorithm'), pipeline='topk', round=round_num,
+                client_id=client.client_id, random_seed=self.config.get('random_seed'),
+                representation='full_weights', granularity='global', error_feedback=False)
+            topk_records.append(topk_record)
+            # Missing FedLAMA tensors retain the baseline only for this diagnostic FedAvg.
+            dense = [g.copy() if w is None else w for g, w in zip(self.global_weights, reconstructed)]
+            topk_updates[client.client_id] = dict(weights=dense, delta_weights=dense, num_samples=num_samples)
+            path = self.trace_dir / 'topk_compression_track.csv'
+            with path.open('a', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=topk_record.keys())
+                if stream.tell() == 0:
+                    writer.writeheader()
+                writer.writerow(topk_record)
+            # A parallel transport experiment; verify lossless server receipt.
+            serialized, wire = client.huffman_payload(local_weights)
+            if huffman_decode(wire) != serialized:
+                raise ValueError('Huffman transport round-trip failed')
+            sizes = {
+                'full_serialized': len(serialized),
+                'full_gzip': len(gzip.compress(serialized)),
+                'delta_gzip': (len(gzip.compress(pickle.dumps(deltas_dictionary)))
+                               if deltas_dictionary is not None else None),
+                'huffman': len(wire),
+            }
+            for key, value in sizes.items():
+                if value is None or pipeline_totals[key] is None:
+                    pipeline_totals[key] = None
+                else:
+                    pipeline_totals[key] += value
+            record = {'algorithm': self.config.get('algorithm'),
+                      'round': round_num, 'client_id': client.client_id,
+                      **{key + '_bytes': value for key, value in sizes.items()}}
+            filename = self.trace_dir / 'pipeline_compression_track.csv'
+            needs_header = not os.path.exists(filename) or os.path.getsize(filename) == 0
+            with open(filename, 'a', newline='', encoding='utf-8') as stream:
+                writer = csv.DictWriter(stream, fieldnames=record.keys())
+                if needs_header:
+                    writer.writeheader()
+                writer.writerow(record)
 
         # 3. Aggregate using Strategy Pattern
         '''self.global_weights, self.delta_weights = self.aggregator.aggregate(self, client_updates, round_num=round_num)'''
@@ -200,6 +257,14 @@ class FLIPSServer:
                     #print(f"Client {id} deltas properly handled")
 
 
+        topk_weights, _ = FedAvgAggregator().aggregate(self, topk_updates, round_num)
+        reference_updates = {}
+        for key, update in client_updates.items():
+            weights = [g.copy() if w is None else w for g, w in zip(self.global_weights, update['weights'])]
+            reference_updates[key] = dict(weights=weights, delta_weights=weights, num_samples=update['num_samples'])
+        reference_weights, _ = FedAvgAggregator().aggregate(self, reference_updates, round_num)
+        aggregation_error = distortion(reference_weights, topk_weights)
+        self.topk_model.set_weights(topk_weights)
         result = self.aggregator.aggregate(self, client_updates, round_num=round_num)
 
         if isinstance(result, tuple):
@@ -279,6 +344,19 @@ class FLIPSServer:
             'delta_loss': float(delta_loss),
         }
         metrics.update(classification_metrics)
+        topk_loss, topk_accuracy = self.topk_model.evaluate(X_test, y_test, verbose=0)
+        predictions = np.argmax(self.topk_model.predict(X_test, verbose=0), axis=1)
+        metrics.update(topk_loss=float(topk_loss), topk_accuracy=float(topk_accuracy),
+                       topk_retention_fraction=self.topk_fraction,
+                       topk_total_bytes=sum(r['payload_bytes'] for r in topk_records),
+                       topk_retained_parameters=sum(r['retained_parameters'] for r in topk_records),
+                       topk_clients=topk_records, random_seed=self.config.get('random_seed'))
+        metrics['topk_avg_bytes'] = metrics['topk_total_bytes'] / len(topk_records)
+        metrics.update({'topk_' + k: v for k, v in self._compute_classification_metrics(y_test, predictions).items()})
+        metrics.update({'topk_aggregation_' + k: v for k, v in aggregation_error.items()})
+        for key, value in pipeline_totals.items():
+            metrics[key + '_total_bytes'] = value
+            metrics[key + '_avg_bytes'] = value / len(selected_clients) if value is not None else None
 
         self.round_metrics.append(metrics)
 
@@ -320,7 +398,7 @@ class FLIPSServer:
                 'reduction_percent': (1 - delta_size_bytes / standard_size_bytes) * 100 if standard_size_bytes > 0 else 0
             }
 
-            csv_filename = "server_compression_track.csv"
+            csv_filename = self.trace_dir / 'server_compression_track.csv'
             file_exists = os.path.isfile(csv_filename)
 
             with open(csv_filename, mode="a", newline="", encoding="utf-8") as csv_file:

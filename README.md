@@ -91,6 +91,116 @@ Edit `configs/config.yaml` to change:
 
 ## Results
 
+### Top-k experiments (shared training trajectory)
+
+Set `topk_retention_fraction` in `configs/config.yaml` to a value in `(0, 1]`
+(for example 0.01, 0.05, 0.10, 0.20, or 0.50). Top-k runs alongside the
+existing pipelines for every participating client. It uses full outgoing local
+weights, before the full-model comparison's float16 cast. Unlike the delta
+pipeline it does not subtract the global model. Retained values preserve their
+original floating-point dtype and bits. Comparisons with float16/gzip or int8
+deltas therefore compare complete compression schemes, including precision.
+
+Global selection keeps `max(1, ceil(p*n))` eligible entries (zero for an empty
+model). Magnitude ties favor the lowest flattened parameter index. Inactive
+`None` tensors are excluded. Selected zeros still occupy a transmitted slot;
+selection sparsity and actual zero sparsity are recorded separately. NaN and
+infinite inputs are rejected. No error feedback or persistent residual is used.
+
+The `TPK1` wire representation contains a magic/version tag, a 4-byte JSON
+header length, JSON tensor shapes/dtypes and retained count, sorted uint32
+indices (uint64 for vectors exceeding 2^32 entries), and original value bytes
+grouped in tensor order. Payload accounting measures the exact length of this
+representation, including all headers. No additional gzip is applied. At high
+retention fractions the sparse format can be larger than the original.
+
+The client encodes and the server reconstructs zeros at omitted positions.
+Reconstructed weights enter the unchanged sample-count-weighted FedAvg
+aggregator. A separate Top-k evaluation model is updated each round; it never
+feeds client training or server momentum. Aggregation distortion is measured
+against uncompressed FedAvg **before** server momentum, so it isolates the
+sparsifier. The existing global metrics include server momentum and are not
+an otherwise identical uncompressed diagnostic model. Non-FedAvg runs still
+use a diagnostic FedAvg for Top-k; omitted FedLAMA tensors use baseline weights
+in both diagnostic aggregates. Use FedAvg (the runner default) for direct
+method comparisons. Independent compressed training trajectories are not
+implemented; these curves measure immediate aggregation quality along the
+shared trajectory, not independent convergence.
+
+Each invocation writes to `new_results/run_<unique-id>/`, including `config.json`,
+timestamped algorithm results, confusion matrices for the existing global model,
+and `metrics_with_delta.json`. The latter includes a `<algorithm>_topk` entry
+using the existing plotting schema. Per-server `traces_<unique-id>/` directories
+contain all compression CSV/log files, including `topk_compression_track.csv`.
+Existing files are preserved. Point plotting tools at the new run directory.
+
+Top-k records per-client original serialized bytes, sparse bytes, retained and
+eligible counts, index/value/metadata byte breakdown, ratio (original/sparse),
+percentage reduction, selection/actual sparsity, compression/decompression
+seconds, MSE, L2 and relative L2 error. Round JSON includes these client records,
+total/average Top-k bytes, retained count, fraction, seed, aggregation distortion,
+accuracy, loss, and macro/weighted F1, precision and recall. Existing metrics
+remain available. Bytes estimate uplink application payload; packet counts,
+delays, retransmissions and utilization are not simulated by this measurement.
+Timing measurements vary between runs even with a fixed seed.
+
+```bash
+source /home/christhian/projects/delta_flip/flips/bin/activate
+python run_experiment.py --config configs/config.yaml --rounds 2 --clients 2 --clients_per_round 2 --epochs 1
+PYTHONPATH=src python -c "from plotting import plot_benchmark_results; plot_benchmark_results('new_results/run_<unique-id>/metrics_with_delta.json')"
+PYTHONPATH=src TF_NUM_INTRAOP_THREADS=1 TF_NUM_INTEROP_THREADS=1 CUDA_VISIBLE_DEVICES=-1 python -m unittest discover -s tests
+```
+
+The test suite includes a two-vehicle/two-round synthetic-data simulation without
+dataset downloads. Change the YAML retention fraction between experiment runs;
+there is no new command-line interface or automatic multi-fraction sweep.
+
+### Parallel compression experiment
+
+Each client update now also runs a Huffman transport experiment. The client
+serializes its full outgoing weights as float16 (preserving inactive `None`
+entries), then Huffman-encodes the serialized bytes. The server decodes the
+payload and checks byte-for-byte equality. This branch measures transport size;
+it does not replace training or aggregation or add a separate accuracy model.
+Huffman is lossless relative to the float16 input; the float16 cast is lossy.
+
+`pipeline_compression_track.csv` records algorithm, round, client ID, and:
+
+| Field | Payload measured |
+| --- | --- |
+| `full_serialized_bytes` | Float16 full model plus pickle metadata |
+| `full_gzip_bytes` | Gzip of that same serialization |
+| `delta_gzip_bytes` | Existing int8 delta + RLE + pickle + gzip |
+| `huffman_bytes` | Huffman of the full-model serialization, including header, frequency table, and bit padding |
+
+The new Huffman format uses a byte alphabet and a deterministic tree rebuilt
+from the transmitted frequency table. It adds no gzip compression. Compression
+can increase size on some inputs. Delta measurements include the scale and
+shape metadata but assume the server already has the baseline model. Missing
+delta payloads are recorded as unavailable, not as zero-byte transmissions.
+FedLAMA's existing delta path may include tensors omitted by its full-model
+path; account for this when interpreting those comparisons.
+
+Round JSON metrics include `<pipeline>_total_bytes` and `<pipeline>_avg_bytes`
+for `full_serialized`, `full_gzip`, `delta_gzip`, and `huffman`. The experiment
+runner saves these in `new_results/metrics_with_delta.json` and timestamped
+per-algorithm files. The existing `avg_compression_bytes` field retains its
+previous meaning and does not measure Huffman traffic.
+
+For each hypothetical pipeline, sum its round totals to obtain uplink payload
+volume. Ideal transmission time at R bits/s is `8 * total_bytes / R`. These
+are application payload measurements, excluding downlink, transport headers,
+retransmissions, latency, and codec execution time. The parallel branches are
+alternative scenarios; do not sum them together as one deployment's traffic.
+The runner currently selects FedAvg; edit its algorithm list to compare others.
+
+Run codec checks with the project environment:
+
+```bash
+source /home/christhian/projects/delta_flip/flips/bin/activate
+PYTHONPATH=src python -m unittest discover -s tests
+```
+
 Results are saved to `results/`:
 - `metrics.npy` - Training metrics per round
 - `plots/training_curves.png` - Accuracy and loss plots

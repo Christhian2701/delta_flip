@@ -223,8 +223,11 @@ def main(args):
     raw_client_data, test_data, stats = load_dataset_noniid(run_config['dataset'], num_clients=run_config['num_clients'], alpha=run_config['alpha_dirichlet'], seed=run_config['random_seed'], num_classes=num_classes)
 
     tf_client_datasets = create_tf_datasets(raw_client_data, batch_size=run_config['batch_size'], augment=True)
-    results_dir = Path("new_results")
-    results_dir.mkdir(exist_ok=True)
+    import uuid
+    results_dir = Path('new_results') / ('run_' + uuid.uuid4().hex)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    base_config['run_output_dir'] = str(results_dir)
+    save_json(base_config, results_dir / 'config.json')
     
     # Init Results Storage
     results = {}
@@ -271,6 +274,11 @@ def main(args):
         
         # Store metrics
         results[algo] = server.round_metrics
+        results[algo + '_topk'] = [dict(m, test_accuracy=m['topk_accuracy'],
+            test_loss=m['topk_loss'], avg_compression_bytes=m['topk_avg_bytes'],
+            **{key: m['topk_' + key] for key in ('f1_macro', 'f1_weighted',
+                'precision_macro', 'precision_weighted', 'recall_macro', 'recall_weighted')})
+            for m in server.round_metrics]
         confusion_payload = None
 
         if server.round_metrics:

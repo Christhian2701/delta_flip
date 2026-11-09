@@ -1,0 +1,3 @@
+algorithm,round,client_id,full_serialized_bytes,full_gzip_bytes,delta_gzip_bytes,huffman_bytes
+fedavg,0,0,19525937,17911900,11095,17957831
+fedavg,1,0,19525937,17913580,46546,17957887

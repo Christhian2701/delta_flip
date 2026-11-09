@@ -16,6 +16,7 @@ libdevice.10.bc
 # Additional folders
 result_stash/
 res_stash
+new_results/run_*
 
 # Models
 vgg_*

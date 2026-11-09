@@ -12,6 +12,8 @@ import copy
 import math
 import os
 import csv
+from huffman import encode as huffman_encode
+from topk import compress as compress_topk
 
 class FLIPSClient:
     """
@@ -316,6 +318,20 @@ class FLIPSClient:
         
         return len(compressed), deltas_dictionary
 
+    def huffman_payload(self, weights):
+        """Encode the same float16 full-model representation used by gzip.
+
+        None entries preserve FedLAMA's inactive tensor positions. Pickle is
+        internal simulation serialization, not safe for untrusted peers.
+        """
+        serialized = pickle.dumps([
+            w.astype(np.float16) if w is not None else None for w in weights
+        ])
+        return serialized, huffman_encode(serialized)
+
+    def topk_payload(self, weights):
+        return compress_topk(weights, self.config.get('topk_retention_fraction', 0.1))
+
     def evaluate(self, X_test, y_test):
         """Evaluate model on test set."""
         # Note: Server usually passes raw global test sets here (numpy arrays)
@@ -396,7 +412,7 @@ class FLIPSClient:
             f"Reduction: {reduction_percent:.2f}%\n"
         )
 
-        csv_filename = "client_compression_track.csv"
+        csv_filename = os.path.join(self.config.get('trace_dir', '.'), 'client_compression_track.csv')
         file_exists = os.path.isfile(csv_filename)
 
         with open(csv_filename, mode="a", newline="", encoding="utf-8") as csv_file:
@@ -406,5 +422,5 @@ class FLIPSClient:
                 writer.writeheader()
             writer.writerow(compression_info)
         
-        with open("compression_comparison_log.txt", "a") as log_file:
+        with open(os.path.join(self.config.get('trace_dir', '.'), 'compression_comparison_log.txt'), "a") as log_file:
             log_file.write(log_message)

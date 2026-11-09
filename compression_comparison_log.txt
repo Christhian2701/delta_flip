@@ -1,0 +1,2 @@
+Client 0 | Algorithm: fedavg | Round: 0 | Original Size: 17911900 bytes | Delta RLE Size: 11095 bytes | Reduction: 99.94%
+Client 0 | Algorithm: fedavg | Round: 1 | Original Size: 17913580 bytes | Delta RLE Size: 46546 bytes | Reduction: 99.74%

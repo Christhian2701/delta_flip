@@ -1,4 +1,40 @@
-# FLIPS - Federated Learning with Importance-driven Pruning and Selection
+# Full Delta — selectable compression training
+
+Set `training_pipeline` in `configs/config.yaml` to `delta_gzip` (default),
+`huffman`, or `topk`. Only the selected codec executes. Its decoded client
+weights enter the configured aggregator, followed by server momentum, and feed
+the next training round. Clients own independent models and optimizers.
+
+- Delta: shared-reference differences → global symmetric int8 scale → zero RLE → pickle → Gzip.
+- Huffman: float16 full weights → pickle → byte Huffman. Lossless relative to float16, not float32.
+- Top-k: largest-magnitude full-weight entries, with `topk_retention_fraction`
+  controlling retention. Omitted entries reconstruct as zero; no error feedback.
+  This is full-weight sparsification, not delta sparsification.
+
+Each invocation writes a readable `new_results/run_METHOD_ALPHA/` directory
+(for example, `run_huffman_0.5`). Repeated runs receive suffixes `_2`, `_3`,
+and so on, preserving earlier results. Each directory contains `config.json`,
+`metrics.json`, per-algorithm metrics, and final confusion matrices. All accuracy,
+loss, F1, precision, and recall values describe the selected method's training.
+`training_pipeline` identifies it in metrics, configuration, and confusion matrices.
+`avg_compression_bytes` and `compression_total_bytes` measure actual payload bytes.
+Per-client `traces_*/compression_track.csv` records bytes, codec time, and numeric
+distortion. Reduction uses outgoing-weight pickle bytes in the original dtype as
+its baseline. This baseline is accounting only. Inactive FedLAMA tensors remain
+`None` and are excluded from delta quantization and numeric distortion.
+There are no parallel diagnostic models, `delta_*` aliases, or `_topk` series.
+For comparison, change YAML and launch separate runs. Seeds and augmented datasets
+are reset per aggregation algorithm; GPU bitwise determinism is not guaranteed.
+Historical artifacts and notes below describe earlier versions.
+
+Run from the project root (for the CUDA libdevice symlink):
+
+```bash
+source /home/christhian/projects/delta_flip/flips/bin/activate
+python run_experiment.py --rounds 1 --clients 2 --clients_per_round 2 --epochs 1
+```
+
+## Historical implementation notes
 
 Implementation of the FLIPS algorithm for Vehicular Federated Learning.
 

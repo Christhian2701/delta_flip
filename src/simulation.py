@@ -92,9 +92,10 @@ def run_federated_learning(clients, server, test_data, config):
                   f"Comp: {int(metrics['avg_compression_bytes'])} B | "
                   f"Clients: {len(selected_clients)} | "
                   f"AvgTau: {avg_contact:.2f} | "
-                  f"delta_acc: {metrics['delta_accuracy']:.4f}")
+                  f"Pipeline: {metrics['training_pipeline']}")
 
     print("-" * 60)
-    print(f"Final Test Accuracy: {server.round_metrics[-1]['test_accuracy']:.4f}")
+    if server.round_metrics:
+        print(f"Final Test Accuracy: {server.round_metrics[-1]['test_accuracy']:.4f}")
 
     return server

@@ -1,10 +1,11 @@
 # FLIPS Configuration
-topk_retention_fraction: 0.10 # Candidates: 0.01, 0.05, 0.10, 0.20, 0.50, 1.0
+training_pipeline: delta_gzip # delta_gzip | huffman | topk; only this codec runs
+topk_retention_fraction: 0.50 # Candidates: 0.01, 0.05, 0.10, 0.20, 0.50, 1.0
 
 # Federated Learning
-num_clients: 10 #100
-clients_per_round: 5
-num_rounds: 10
+num_clients: 50 #100
+clients_per_round: 10
+num_rounds: 100
 local_epochs: 5
 batch_size: 32
 learning_rate: 0.01

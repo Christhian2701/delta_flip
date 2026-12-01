@@ -16,7 +16,7 @@ from sklearn.metrics import confusion_matrix
 #avoiding log clutter from tensorflow with gpu
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 #avoiding to  use more than one gpu
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1")
 
 
 # Add src to path
@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
 from model import build_cnn, compile_model
 from data import create_tf_datasets, load_dataset_noniid
+from compression import validate_config
 from client import FLIPSClient
 from server import FLIPSServer
 from simulation import run_federated_learning
@@ -101,6 +102,23 @@ def convert_numpy(obj):
     return obj
 
 
+def create_run_directory(config, root=Path('new_results')):
+    """Create a readable run directory without overwriting previous runs."""
+    method = validate_config(config)
+    alpha = str(float(config['alpha_dirichlet']))
+    stem = f"run_{method}_{alpha}"
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    counter = 1
+    while True:
+        candidate = root / (stem if counter == 1 else f"{stem}_{counter}")
+        try:
+            candidate.mkdir()
+            return candidate
+        except FileExistsError:
+            counter += 1
+
+
 def resolve_output_path(results_dir, filename):
     """Avoid overwriting existing result files by appending a numeric suffix."""
     candidate = results_dir / filename
@@ -145,7 +163,7 @@ def save_algorithm_results(results_dir, algorithm, metrics, confusion_payload=No
 
 def save_combined_results(results_dir, results, confusion_payloads):
     """Persist the full post-run consolidated outputs."""
-    out_file = results_dir / "metrics_with_delta.json"
+    out_file = results_dir / "metrics.json"
     save_json(results, out_file)
     print(f"Saved comparative metrics to {out_file}")
 
@@ -160,11 +178,13 @@ def save_combined_results(results_dir, results, confusion_payloads):
 def main(args):
     """Main experiment runner with Algorithm Comparison."""
     print("=" * 70)
-    print("FLIPS vs FedAvg - Benchmarking Experiment")
+    print("Federated learning with selected compression")
     print("=" * 70)
 
     # Load config
     base_config = load_config(args.config)
+    base_config['training_pipeline'] = validate_config(base_config)
+    print(f"Training pipeline: {base_config['training_pipeline']}")
 
     # Override with command line args
     if args.rounds:
@@ -222,10 +242,7 @@ def main(args):
 
     raw_client_data, test_data, stats = load_dataset_noniid(run_config['dataset'], num_clients=run_config['num_clients'], alpha=run_config['alpha_dirichlet'], seed=run_config['random_seed'], num_classes=num_classes)
 
-    tf_client_datasets = create_tf_datasets(raw_client_data, batch_size=run_config['batch_size'], augment=True)
-    import uuid
-    results_dir = Path('new_results') / ('run_' + uuid.uuid4().hex)
-    results_dir.mkdir(parents=True, exist_ok=True)
+    results_dir = create_run_directory(base_config)
     base_config['run_output_dir'] = str(results_dir)
     save_json(base_config, results_dir / 'config.json')
     
@@ -238,7 +255,7 @@ def main(args):
     # Define algorithms to run
     # Comparison: FLIPS vs FedAvg vs FedBuff vs FedProx vs FedLama
     #algorithms = ['flips', 'fedavg', 'fedbuff', 'fedprox', 'fedlama']
-    algorithms = ['fedavg']
+    algorithms = ['fedavg', 'fedbuff']
     
     for algo in algorithms:
         print(f"\n" + "#" * 60)
@@ -254,6 +271,9 @@ def main(args):
             
         print(f"Building fresh model for {algo}...")
 
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(run_config['random_seed'])
+        tf_client_datasets = create_tf_datasets(raw_client_data, batch_size=run_config['batch_size'], augment=True)
         model = build_cnn(num_classes=num_classes, input_shape=model_input_shape)
 
         model = compile_model(model, learning_rate=run_config['learning_rate'])
@@ -274,11 +294,6 @@ def main(args):
         
         # Store metrics
         results[algo] = server.round_metrics
-        results[algo + '_topk'] = [dict(m, test_accuracy=m['topk_accuracy'],
-            test_loss=m['topk_loss'], avg_compression_bytes=m['topk_avg_bytes'],
-            **{key: m['topk_' + key] for key in ('f1_macro', 'f1_weighted',
-                'precision_macro', 'precision_weighted', 'recall_macro', 'recall_weighted')})
-            for m in server.round_metrics]
         confusion_payload = None
 
         if server.round_metrics:
@@ -290,6 +305,7 @@ def main(args):
                 algo,
                 server.round_metrics[-1]['round'],
             )
+            confusion_payload['training_pipeline'] = run_config['training_pipeline']
             confusion_payloads[algo] = confusion_payload
 
         save_algorithm_results(

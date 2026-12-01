@@ -37,7 +37,7 @@ class TopKTests(unittest.TestCase):
         for i, (w, n) in enumerate((([1., -4.], 1), ([3., 2.], 3))):
             r = decompress(compress([np.array(w)], .5)[0])
             updates[i] = dict(weights=r, delta_weights=r, num_samples=n)
-        result, _ = FedAvgAggregator().aggregate(SimpleNamespace(global_weights=[np.zeros(2)]), updates)
+        result = FedAvgAggregator().aggregate(SimpleNamespace(global_weights=[np.zeros(2)]), updates)
         np.testing.assert_array_equal(result[0], [2.25, -1.])
 
     def test_small_vehicle_simulation(self):
@@ -57,13 +57,10 @@ class TopKTests(unittest.TestCase):
             ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(4)
             clients = [FLIPSClient(i, dict(train_ds=ds, val_ds=ds, num_samples=4), model, config) for i in range(2)]
             server = FLIPSServer(model, config)
-            if not getattr(server.delta_model, 'compiled', False):
-                server.delta_model.compile(optimizer='sgd', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
             run_federated_learning(clients, server, (x, y), config)
             self.assertEqual(len(server.round_metrics), 2)
             for m in server.round_metrics:
-                self.assertGreater(m['topk_total_bytes'], 0)
-                self.assertEqual(m['topk_total_bytes'], sum(r['payload_bytes'] for r in m['topk_clients']))
-                self.assertIn('huffman_total_bytes', m)
-                self.assertTrue(np.isfinite(m['topk_loss']))
+                self.assertGreater(m['compression_total_bytes'], 0)
+                self.assertEqual(m['training_pipeline'], 'delta_gzip')
+                self.assertTrue(np.isfinite(m['test_loss']))
 

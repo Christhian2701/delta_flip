@@ -17,6 +17,7 @@ libdevice.10.bc
 result_stash/
 res_stash
 new_results/run_*
+new_results/*
 
 # Models
 vgg_*
@@ -27,3 +28,10 @@ system_*
 new_results/confusion_*
 new_results/final_*
 new_results/metrics_*
+
+client_compression_track.csv
+libdevice.10.bc
+pipeline_compression_track.csv
+server_compression_track.csv
+compression_comparison_log.txt
+alg_description

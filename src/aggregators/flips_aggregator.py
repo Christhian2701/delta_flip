@@ -34,42 +34,11 @@ class FLIPSAggregator(BaseAggregator):
         
         # Create zero-filled accumulators
         new_weights = [np.zeros_like(w) for w in server.global_weights]
-        new_delta_weights = [np.zeros_like(w) for w in server.global_weights]
 
         new_weights = self.process_layer(server, client_updates, new_weights, weights_key='weights')
 
-        new_delta_weights = self.process_layer(server, client_updates, new_delta_weights, weights_key='delta_weights')
 
-        return new_weights, new_delta_weights
-
-
-        '''if client_updates[list(client_updates.keys())[0]]['deltas_dictionary'] is not None:
-            print("DELTAS DICTIONARY WAS FOUND IN BASE AGGREGATOR")
-
-            for client_id, update in client_updates.items():
-
-
-                #print(f"Keys in deltas_dictionary id {client_id}: {client_updates[client_id]['deltas_dictionary'].keys()}")
-
-                deltas_dictionary = client_updates[client_id]['deltas_dictionary']
-
-                decoded = decode_rle(deltas_dictionary['vector'])
-                scale = deltas_dictionary['scale']
-                dequantized = dequantize(decoded, scale)
-                flat = unflatten(dequantized, deltas_dictionary['metadata'])
-                rebuilt_weights = apply_deltas(server.global_weights, flat)
-
-                client_updates[client_id]['rebuilt_weights'] = rebuilt_weights
-                #ideia para depois, encontrar qual etapa ocorre IMEDIATAMENTE ANTES da agregação
-                # para tratar os deltas lá e já chegar aqui sem precisar desse processamento
-                
-
-            #new_delta_weights = self.process_layer ???
-            new_delta_weights = self.process_layer(server, client_updates, new_delta_weights, weights_key='rebuilt_weights')            
-
-            return new_weights, new_delta_weights
-'''
-
+        return new_weights
 
 
     def process_layer(self,server, client_updates, new_weights, weights_key='weights'):

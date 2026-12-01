@@ -68,11 +68,13 @@ def plot_benchmark_results(metrics_file='results/metrics.json'):
                 marker=markers.get(algo, '.'), linestyle='--', markersize=4)
 
     ax.set_xlabel('Round')
-    ax.set_ylabel('Avg Update Size (MB)')
+    ax.set_ylabel('Avg Update Size (MiB)')
     ax.set_title('Communication Overhead')
     ax.grid(True, alpha=0.3)
     ax.legend()
 
+    pipelines = sorted({m.get('training_pipeline', 'legacy') for rows in results.values() for m in rows})
+    fig.suptitle('Training pipeline: ' + ', '.join(pipelines))
     plt.tight_layout()
     
     out_dir = Path(metrics_file).parent

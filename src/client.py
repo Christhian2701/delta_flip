@@ -12,8 +12,6 @@ import copy
 import math
 import os
 import csv
-from huffman import encode as huffman_encode
-from topk import compress as compress_topk
 
 class FLIPSClient:
     """
@@ -46,7 +44,7 @@ class FLIPSClient:
 
         # Clone model for this client
         self.old_model = None 
-        self.model = model
+        self.model = keras.models.clone_model(model)
         self.model.set_weights(model.get_weights())
         self.model.compile(
             optimizer=keras.optimizers.SGD(learning_rate=config['learning_rate'],
@@ -140,14 +138,8 @@ class FLIPSClient:
             if active_indices is not None:
                 local_weights = [w if i in active_indices else None for i, w in enumerate(local_weights)]
 
-            try:
-                _, deltas_dictionary = self.quantize_and_compress(round_num)
-            except Exception as e:
-                print(f"Error during quantization/compression for client {self.client_id}: {e}")
-                deltas_dictionary = None
+            return local_weights, self.num_samples, {}
 
-            return local_weights, self.num_samples, {}, 0, deltas_dictionary
-            
         # Standard FedAvg / FLIPS training
         # NEW: Cleaned up double fit call, strictly using the Dataset objects
         history = self.model.fit(
@@ -168,13 +160,7 @@ class FLIPSClient:
             if active_indices is not None:
                 local_weights = [w if i in active_indices else None for i, w in enumerate(local_weights)]
             
-            try:
-                _, deltas_dictionary = self.quantize_and_compress(round_num)
-            except Exception as e:
-                print(f"Error during quantization/compression for client {self.client_id}: {e}")
-                deltas_dictionary = None
-
-            return local_weights, self.num_samples, {}, 0, deltas_dictionary 
+            return local_weights, self.num_samples, {}
 
         # Phase 2 logic (FLIPS)
         omega = self.get_context_factor()
@@ -188,10 +174,9 @@ class FLIPSClient:
                 importance_scores = {k: v / max_imp for k, v in importance_scores.items()}
         
         pruning_ratio = self.prune_model(importance_scores, self.contact_time)
-        compressed_size, deltas_dictionary = self.quantize_and_compress(round_num)
         local_weights = self.model.get_weights()
 
-        return local_weights, self.num_samples, importance_scores, compressed_size, deltas_dictionary
+        return local_weights, self.num_samples, importance_scores
 
     def compute_shap_importance(self):
         """
@@ -291,136 +276,3 @@ class FLIPSClient:
             layer.set_weights(weights)
             
         return pruned_params / max(1, total_params)
-
-    def quantize_and_compress(self, round_num=0):
-        weights = self.model.get_weights()
-        old_weights = self.old_model if self.old_model is not None else [np.zeros_like(w) for w in weights]
-
-        deltas = self.get_deltas(old_weights, weights)
-        deltas_dictionary = self.get_flat(deltas)
-        deltas_dictionary['vector'], deltas_dictionary['scale'] = self.uniform_quantization(deltas_dictionary['vector'])
-        encoded_deltas = self.rle_encoding(deltas_dictionary['vector'])
-        deltas_dictionary['vector'] = encoded_deltas
-
-        delta_serialized = pickle.dumps(deltas_dictionary)
-        delta_compressed = gzip.compress(delta_serialized)
-        delta_size_bytes = len(delta_compressed)
-        
-        quantized_weights = []
-        for w in weights:
-            quantized_weights.append(w.astype(np.float16))
-            
-        serialized = pickle.dumps(quantized_weights)
-        compressed = gzip.compress(serialized)
-        original_size_bytes = len(compressed)
-         
-        self.comparison(original_size_bytes, delta_size_bytes, round_num)
-        
-        return len(compressed), deltas_dictionary
-
-    def huffman_payload(self, weights):
-        """Encode the same float16 full-model representation used by gzip.
-
-        None entries preserve FedLAMA's inactive tensor positions. Pickle is
-        internal simulation serialization, not safe for untrusted peers.
-        """
-        serialized = pickle.dumps([
-            w.astype(np.float16) if w is not None else None for w in weights
-        ])
-        return serialized, huffman_encode(serialized)
-
-    def topk_payload(self, weights):
-        return compress_topk(weights, self.config.get('topk_retention_fraction', 0.1))
-
-    def evaluate(self, X_test, y_test):
-        """Evaluate model on test set."""
-        # Note: Server usually passes raw global test sets here (numpy arrays)
-        # So this function is safe to leave as-is for server-side evaluation
-        loss, accuracy = self.model.evaluate(X_test, y_test, verbose=0)
-        return loss, accuracy
-
-    def get_deltas(self, global_weights, new_weights):
-        return [new_w - old_w for new_w, old_w in zip(new_weights, global_weights)]
-
-    def get_flat(self, weights):
-        tensors = []
-        metadata = {}
-
-        for index, layer in enumerate(weights):
-            metadata[index] = {
-                'shape': layer.shape,
-                'size': layer.size
-            }
-            tensors.append(layer.flatten())
-
-        deltas_flat = {
-            'vector': np.concatenate(tensors),
-            'metadata': metadata
-        }
-        return deltas_flat
-
-    def uniform_quantization(self, vector):
-        max_abs = np.max(np.abs(vector))
-        scale = max_abs / 127.0 if max_abs > 0 else 1.0 # Prevent division by zero
-        result = np.clip(np.round(vector / scale), -127, 127).astype(np.int8)
-        return result, scale
-
-    def rle_encoding(self, values):
-        sentinel = -128
-        max_run = 127 
-        encoded = []
-        i, n = 0, len(values) 
-
-        while i < n:
-            if abs(values[i]) == 0:
-                sequence_length = 0
-                while i < n and abs(values[i]) == 0:
-                    sequence_length += 1
-                    i += 1
-                
-                while sequence_length > 0:
-                    chunk = min(sequence_length, max_run)
-                    encoded.append(sentinel)
-                    encoded.append(chunk)
-                    sequence_length -= chunk
-            else:
-                encoded.append(values[i])
-                i += 1
-        return encoded
-
-    def comparison(self, bytes_original, bytes_delta, round_num):
-        if bytes_original > 0:
-            reduction_percent = (1 - (bytes_delta / bytes_original)) * 100
-        else:
-            reduction_percent = 0.0
-
-        compression_info ={
-            'algorithm': self.config.get('algorithm', 'Indefinido'),
-            'round': round_num,
-            'client_id': self.client_id,
-            'original_size_bytes': bytes_original,
-            'delta_size_bytes': bytes_delta,
-            'reduction_percent': reduction_percent
-        }
-
-        log_message = (
-            f"Client {self.client_id} | "
-            f"Algorithm: {self.config.get('algorithm')} | "
-            f"Round: {round_num} | "
-            f"Original Size: {bytes_original} bytes | "
-            f"Delta RLE Size: {bytes_delta} bytes | "
-            f"Reduction: {reduction_percent:.2f}%\n"
-        )
-
-        csv_filename = os.path.join(self.config.get('trace_dir', '.'), 'client_compression_track.csv')
-        file_exists = os.path.isfile(csv_filename)
-
-        with open(csv_filename, mode="a", newline="", encoding="utf-8") as csv_file:
-            fieldnames = compression_info.keys()
-            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(compression_info)
-        
-        with open(os.path.join(self.config.get('trace_dir', '.'), 'compression_comparison_log.txt'), "a") as log_file:
-            log_file.write(log_message)

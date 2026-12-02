@@ -35,3 +35,4 @@ pipeline_compression_track.csv
 server_compression_track.csv
 compression_comparison_log.txt
 alg_description
+CHANGE_*

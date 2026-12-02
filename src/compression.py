@@ -6,12 +6,26 @@ import huffman
 import topk
 
 
+def validate_clip_percentile(value):
+    """Validate the optional per-tensor delta clipping percentile."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        raise ValueError('clip_percentile must be a number in (0, 100] or null')
+    value = float(value)
+    if not np.isfinite(value) or not 0 < value <= 100:
+        raise ValueError('clip_percentile must be a number in (0, 100] or null')
+    return value
+
+
 def validate_config(config):
     method = config.get('training_pipeline', 'delta_gzip')
     if method not in ('delta_gzip', 'huffman', 'topk'):
         raise ValueError('training_pipeline must be delta_gzip, huffman, or topk')
     if method == 'topk':
         topk.validate_fraction(config.get('topk_retention_fraction', .1))
+    validate_clip_percentile(config.get('clip_percentile', 99.9))
     return method
 
 
@@ -29,6 +43,8 @@ class Codec:
     def __init__(self, config):
         self.method = validate_config(config)
         self.fraction = config.get('topk_retention_fraction', .1)
+        self.clip_percentile = validate_clip_percentile(
+            config.get('clip_percentile', 99.9))
 
     def encode(self, weights, reference):
         mask = [w is not None for w in weights]
@@ -38,11 +54,28 @@ class Codec:
         if self.method == 'huffman':
             raw = pickle.dumps([None if w is None else w.astype(np.float16) for w in weights])
             return huffman.encode(raw), {}
-        arrays = [(w - ref).ravel() for w, ref in zip(weights, reference) if w is not None]
-        vector = np.concatenate(arrays) if arrays else np.array([], dtype=np.float32)
-        maximum = float(np.max(np.abs(vector))) if vector.size else 0.
-        scale = maximum / 127 if maximum else 1.
-        values = np.clip(np.round(vector / scale), -127, 127).astype(np.int8)
+        quantized = []
+        scales = np.zeros(len(reference), dtype=np.float32)
+        for index, (w, ref) in enumerate(zip(weights, reference)):
+            if w is None:
+                continue
+            delta = np.asarray(w) - np.asarray(ref)
+            abs_delta = np.abs(delta)
+            if not abs_delta.size:
+                maximum = 0.
+            elif self.clip_percentile is None:
+                maximum = float(np.max(abs_delta))
+            else:
+                maximum = float(np.percentile(abs_delta, self.clip_percentile))
+            if maximum == 0.:
+                values = np.zeros(delta.shape, dtype=np.int8)
+            else:
+                scales[index] = np.float32(maximum / 127.)
+                values = np.clip(
+                    np.round(delta / scales[index]), -127, 127).astype(np.int8)
+            quantized.append(values.ravel())
+        values = (np.concatenate(quantized)
+                  if quantized else np.array([], dtype=np.int8))
         encoded, i = [], 0
         while i < len(values):
             if values[i] != 0:
@@ -59,7 +92,7 @@ class Codec:
                     count -= chunk
                 i = end
         payload = dict(mask=mask, shapes=[list(w.shape) if w is not None else None for w in weights],
-                       scale=scale, vector=encoded)
+                       scales=scales, vector=encoded)
         return gzip.compress(pickle.dumps(payload), mtime=0), {}
 
     def decode(self, wire, reference, mask):
@@ -73,9 +106,11 @@ class Codec:
                 if data['mask'] != mask or data['shapes'] != [
                         list(r.shape) if active else None for r, active in zip(reference, mask)]:
                     raise ValueError('Delta metadata mismatch')
-                scale = data['scale']
-                if not np.isfinite(scale) or scale <= 0:
-                    raise ValueError('Invalid quantization scale')
+                scales = np.asarray(data['scales'])
+                if scales.shape != (len(reference),):
+                    raise ValueError('Delta scale count mismatch')
+                if not np.all(np.isfinite(scales)) or np.any(scales < 0):
+                    raise ValueError('Invalid quantization scales')
                 values, flat, i = data['vector'], [], 0
                 expected = sum(r.size for r, active in zip(reference, mask) if active)
                 while i < len(values):
@@ -95,11 +130,13 @@ class Codec:
                         raise ValueError('Delta length exceeds tensor sizes')
                 if len(flat) != expected:
                     raise ValueError('Delta length mismatch')
-                flat = np.asarray(flat, dtype=np.float32) * scale
+                flat = np.asarray(flat, dtype=np.int8)
                 weights, offset = [], 0
-                for ref, active in zip(reference, mask):
+                for index, (ref, active) in enumerate(zip(reference, mask)):
                     if active:
-                        weights.append(ref + flat[offset:offset + ref.size].reshape(ref.shape))
+                        quantized = flat[offset:offset + ref.size].reshape(ref.shape)
+                        delta = quantized.astype(np.float32) * scales[index]
+                        weights.append(ref + delta)
                         offset += ref.size
                     else:
                         weights.append(None)

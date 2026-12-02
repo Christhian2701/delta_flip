@@ -1,6 +1,7 @@
 # FLIPS Configuration
 training_pipeline: delta_gzip # delta_gzip | huffman | topk; only this codec runs
-topk_retention_fraction: 0.50 # Candidates: 0.01, 0.05, 0.10, 0.20, 0.50, 1.0
+topk_retention_fraction: 0.10 # Candidates: 0.01, 0.05, 0.10, 0.20, 0.50, 1.0
+clip_percentile: 99.9 # Delta per-tensor clipping; use null for no clipping
 
 # Federated Learning
 num_clients: 50 #100
